@@ -1424,7 +1424,8 @@ static std::vector<uint32_t> get_fa_spec_constants(const vk_fa_pipeline_state& s
     };
 }
 
-static bool ggml_vk_matmul_shmem_support(const vk_device& device, const std::vector<uint32_t>& warptile, bool mul_mat_id, ggml_type src0_type) {
+// fp32: the scalar shaders built without fp16 (FLOAT_TYPE float, no coopmat staging)
+static bool ggml_vk_matmul_shmem_support(const vk_device& device, const std::vector<uint32_t>& warptile, bool mul_mat_id, ggml_type src0_type, bool fp32 = false) {
 
     uint32_t lut_size = 0;
     switch (src0_type) {
@@ -1466,13 +1467,13 @@ static bool ggml_vk_matmul_shmem_support(const vk_device& device, const std::vec
     // Needs to stay aligned with ggml_vk_mul_mm_spec.
     const bool intel_shmem_stride_pad_zero = device->vendor_id == VK_VENDOR_ID_INTEL && device->coopmat_support &&
                                               device->driver_id == vk::DriverId::eIntelProprietaryWindows;
-    const uint32_t bank_conflict_offset = intel_shmem_stride_pad_zero ? 0 : (device->coopmat_support ? 8 : 1);
-    const uint32_t type_size = device->fp16 ? sizeof(ggml_fp16_t) : sizeof(float);
+    const uint32_t bank_conflict_offset = fp32 ? 2 : intel_shmem_stride_pad_zero ? 0 : (device->coopmat_support ? 8 : 1);
+    const uint32_t type_size = (device->fp16 && !fp32) ? sizeof(ggml_fp16_t) : sizeof(float);
     const uint32_t warps = warptile[0] / warptile[10];
 
     const uint32_t load_bufs = (warptile[1] + warptile[2]) * (warptile[3] + bank_conflict_offset) * type_size;
     const uint32_t mmid_row_ids = mul_mat_id ? (warptile[2] * 2 * sizeof(uint16_t)) : 0;
-    const uint32_t coopmat_stage = device->coopmat_support ? warptile[7] * warptile[8] / warps * sizeof(float) : 0;
+    const uint32_t coopmat_stage = (device->coopmat_support && !fp32) ? warptile[7] * warptile[8] / warps * sizeof(float) : 0;
     const uint32_t ballots_sh = mul_mat_id ? (warps * 4 * sizeof(uint32_t)) : 0;
 
     const uint32_t total_size = load_bufs + mmid_row_ids + coopmat_stage + lut_size + ballots_sh;
@@ -2216,9 +2217,10 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         uint32_t push_constant_size, uint32_t param_count,
         const spec_fn_t& spec_fn,
         bool disable_robustness = false, bool require_full_subgroups = false, uint32_t required_subgroup_size = 0,
-        bool create_aligned = true, bool pin_subgroup_to_warp = false
+        bool create_aligned = true, bool pin_subgroup_to_warp = false,
+        std::map<vk_matmul_pipeline_key, std::vector<vk_matmul_pipeline_pair>> * pipelines = nullptr
     ) {
-        auto& vec = device->pipeline_matmul[key];
+        auto& vec = (pipelines ? *pipelines : device->pipeline_matmul)[key];
         const bool first_call = vec.empty();
         for (size_t i = 0; i < tile_configs.size(); i++) {
             const auto& tc = tile_configs[i];
@@ -2796,6 +2798,58 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
 #undef X_SG_ID_FP32
             }
         }
+    }
+
+    // [TAG_GGML_PREC] a src1 that must not go below bf16 cannot go through the fp16 shaders or q8_1: build the scalar fp32 quant x f32 shaders too (without fp16 they are pipeline_matmul)
+    if (device->fp16) {
+        const uint32_t wm_s = device->subgroup_size == 8 ? 8 : 32;
+        const std::vector<vk_tile_config> tc_fp32 = {
+            {{ subgroup_size_32, 32,  32, 32, wm_s,          32, 2, 2, 2, 1, subgroup_size_8 }, { 32,  32, 1 },  32},
+            {{ 128,              64,  64, 32, mm_warp_8,     32, 2, 4, 2, 1, mm_warp_8 },       { 64,  64, 1 },  64},
+            {{ 128,             128, 128, 32, mm_warp_8 * 2, 64, 2, 4, 4, 1, mm_warp_8 },       {128, 128, 1 }, 128},
+        };
+        const std::vector<vk_tile_config> tc_fp32_id = {
+            {{ mul_mat_subgroup_size_32, 32,  32, 32, wm_s,                  32, 2, 2, 2, 1, mul_mat_subgroup_size_8 }, { 32,  32, 1 },  32},
+            {{ 128,                      64,  64, 32, mul_mat_mm_warp_8,     32, 2, 4, 2, 1, mul_mat_mm_warp_8 },       { 64,  64, 1 },  64},
+            {{ 128,                     128, 128, 32, mul_mat_mm_warp_8 * 2, 64, 2, 4, 4, 1, mul_mat_mm_warp_8 },       {128, 128, 1 }, 128},
+        };
+        // the tile selector picks by index: keep the tiles from the smallest up to the first that does not fit
+        auto fp32_tc = [&](ggml_type type, bool is_id) {
+            std::vector<vk_tile_config> tc;
+            for (const auto & c : is_id ? tc_fp32_id : tc_fp32) {
+                if (!ggml_vk_matmul_shmem_support(device, c.warptile, is_id, type, true)) {
+                    break;
+                }
+                tc.push_back(c);
+            }
+            return tc;
+        };
+        auto fp32_create = [&](ggml_type type, bool is_id, bool quant_spec, const std::string & name, size_t len, const void * data) {
+            const auto tc = fp32_tc(type, is_id);
+            if (tc.empty()) {
+                return;
+            }
+            spec_fn_t spec = [quant_spec, type](const std::vector<uint32_t> & wt, bool a) {
+                std::vector<uint32_t> s = wt;
+                s.push_back(a ? 1u : 0u);  // ALIGNED
+                if (quant_spec) {
+                    s.push_back((uint32_t) type);  // MmTypeA
+                }
+                return s;
+            };
+            create_mm_pipelines({type, GGML_TYPE_F32, is_id, false}, tc, name, len, data,
+                is_id ? sizeof(vk_mat_mat_id_push_constants) : sizeof(vk_mat_mat_push_constants), is_id ? mul_mat_id_param_count : 3,
+                spec, false, false, 0, true, false, &device->pipeline_matmul_fp32);
+        };
+        for (const auto type : non_lut_quant_types) {
+            fp32_create(type, false, true, "matmul_quant_f32_fp32", matmul_quant_f32_fp32_len, matmul_quant_f32_fp32_data);
+            fp32_create(type, true,  true, "matmul_id_quant_f32_fp32", matmul_id_quant_f32_fp32_len, matmul_id_quant_f32_fp32_data);
+        }
+#define X_FP32(TYPE, tstr) \
+        fp32_create(TYPE, false, false, "matmul_" #tstr "_f32_fp32", matmul_##tstr##_f32_fp32_len, matmul_##tstr##_f32_fp32_data); \
+        fp32_create(TYPE, true,  false, "matmul_id_" #tstr "_f32_fp32", matmul_id_##tstr##_f32_fp32_len, matmul_id_##tstr##_f32_fp32_data);
+        FOR_EACH_LUT_TYPE(X_FP32)
+#undef X_FP32
     }
 #undef FOR_EACH_LUT_TYPE
 #undef FOR_EACH_LUT_TYPE_NONFP4
@@ -6003,6 +6057,26 @@ static const std::vector<vk_matmul_pipeline_pair>* ggml_vk_get_mul_mat_mat_pipel
     return &it->second;
 }
 
+// [TAG_GGML_PREC] src1 must not go below bf16 (activations beyond the half range): neither q8_1 (fp16 scales) nor fp16
+static bool ggml_vk_mul_mat_src1_wide(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst) {
+    if (!ggml_is_quantized(src0->type) || src1->type != GGML_TYPE_F32) {
+        return false;
+    }
+    const ggml_prec prec = (ggml_prec) ggml_get_op_params_i32(dst, 3);
+    return prec == GGML_PREC_F32 || prec == GGML_PREC_BF16;
+}
+
+// the scalar fp32 quant x f32 pipelines for such a src1, nullptr if there are none for this type
+static const std::vector<vk_matmul_pipeline_pair>* ggml_vk_get_mul_mat_mat_pipeline_map_wide(
+        ggml_backend_vk_context * ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst, bool mul_mat_id) {
+    if (!ggml_vk_mul_mat_src1_wide(src0, src1, dst)) {
+        return nullptr;
+    }
+    auto & map = ctx->device->fp16 ? ctx->device->pipeline_matmul_fp32 : ctx->device->pipeline_matmul;
+    auto it = map.find({src0->type, GGML_TYPE_F32, mul_mat_id, false});
+    return (it == map.end() || it->second.empty()) ? nullptr : &it->second;
+}
+
 static vk_pipeline ggml_vk_guess_matmul_pipeline_map(ggml_backend_vk_context * ctx,
         const std::vector<vk_matmul_pipeline_pair>& configs,
         uint32_t m, uint32_t n, bool aligned, bool mul_mat_id) {
@@ -6337,27 +6411,34 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
     // If src0 is BF16, try to use a BF16 x BF16 multiply
     ggml_type f16_type = src0->type == GGML_TYPE_BF16 ? GGML_TYPE_BF16 : GGML_TYPE_F16;
 
+    // [TAG_GGML_PREC] a src1 that must not go below bf16 stays f32 and goes through the scalar fp32 shaders
+    const std::vector<vk_matmul_pipeline_pair>* mmp_map_wide = x_non_contig ? nullptr : ggml_vk_get_mul_mat_mat_pipeline_map_wide(ctx, src0, src1, dst, false);
+    const bool y_wide = mmp_map_wide != nullptr;
+
     // Prefer the int8 MMQ path (quantize src1 to q8_1) whenever a matching pipeline exists.
     // The pipeline lookup returns nullptr for types without a q8_1 pipeline (e.g. RDNA4-skipped
     // quants), in which case coopmat1 falls back to the f16 B-type quant matmul below.
-    bool quantize_y = (ctx->device->integer_dot_product || ctx->device->coopmat_int_support) &&
+    bool quantize_y = !y_wide && (ctx->device->integer_dot_product || ctx->device->coopmat_int_support) &&
                       src1->type == GGML_TYPE_F32 && ggml_is_contiguous(src1) && (ne11 * ne10) % 4 == 0;
 
     // Check for mmq first
-    const std::vector<vk_matmul_pipeline_pair>* mmp_map = quantize_y ? ggml_vk_get_mul_mat_mat_pipeline_map(ctx, src0->type, GGML_TYPE_Q8_1, (ggml_prec)dst->op_params[0]) : nullptr;
+    const std::vector<vk_matmul_pipeline_pair>* mmp_map = quantize_y ? ggml_vk_get_mul_mat_mat_pipeline_map(ctx, src0->type, GGML_TYPE_Q8_1, (ggml_prec)dst->op_params[0]) : mmp_map_wide;
     if (mmp_map == nullptr) {
         quantize_y = false;
     }
 
-    const bool y_non_contig = (ctx->device->coopmat2 && src1->type == GGML_TYPE_F32) ||
+    const bool y_non_contig = y_wide ? !ggml_vk_dim01_contiguous(src1) :
+                              (ctx->device->coopmat2 && src1->type == GGML_TYPE_F32) ||
                               // coopmat1: force f32->f16 conversion so the f16 B-type quant pipeline is
                               // used, but only when the int8 MMQ path above is not taken.
                               (ctx->device->coopmat_support && !ctx->device->coopmat2 && !quantize_y &&
                                ggml_is_quantized(src0->type) && src1->type == GGML_TYPE_F32) ||
                               (src0->type == GGML_TYPE_BF16 && src1->type != GGML_TYPE_BF16) ||
                               !ggml_vk_dim01_contiguous(src1);
+    // the type a non-contiguous src1 is copied to
+    const ggml_type y_copy_type = y_wide ? GGML_TYPE_F32 : f16_type;
 
-    const bool y_f32_kernel = src1->type == GGML_TYPE_F32 && !y_non_contig;
+    const bool y_f32_kernel = src1->type == GGML_TYPE_F32 && (y_wide || !y_non_contig);
 
     if (mmp_map == nullptr) {
         // Fall back to f16 dequant mul mat
@@ -6411,7 +6492,7 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
         to_fp16_vk_0 = ggml_vk_get_to_fp16(ctx, src0->type);
     }
     if (y_non_contig) {
-        to_fp16_vk_1 = ggml_vk_get_cpy_pipeline(ctx, src1, nullptr, f16_type);
+        to_fp16_vk_1 = ggml_vk_get_cpy_pipeline(ctx, src1, nullptr, y_copy_type);
     } else {
         to_fp16_vk_1 = ggml_vk_get_to_fp16(ctx, src1->type);
     }
@@ -6693,7 +6774,7 @@ static void ggml_vk_mul_mat_vec_q_f16(ggml_backend_vk_context * ctx, vk_context&
     const bool y_non_contig = !ggml_vk_dim01_contiguous(src1);
 
     const bool f16_f32_kernel = src1->type == GGML_TYPE_F32;
-    bool quantize_y = ctx->device->integer_dot_product && src1->type == GGML_TYPE_F32 && ggml_is_contiguous(src1) && !y_non_contig && (ne11 * ne10) % 4 == 0 && ggml_vk_should_use_mmvq(ctx->device, ne01, ne11, ne10, src0->type);
+    bool quantize_y = !ggml_vk_mul_mat_src1_wide(src0, src1, dst) && ctx->device->integer_dot_product && src1->type == GGML_TYPE_F32 && ggml_is_contiguous(src1) && !y_non_contig && (ne11 * ne10) % 4 == 0 && ggml_vk_should_use_mmvq(ctx->device, ne01, ne11, ne10, src0->type);
 
     vk_pipeline to_fp16_vk_0 = nullptr;
     vk_pipeline to_fp16_vk_1 = nullptr;
@@ -7406,7 +7487,12 @@ static void ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
 #else
     const bool y_decode_vector_staging = false;
 #endif
-    const bool y_non_contig = y_decode_vector_staging ||
+    // [TAG_GGML_PREC] a src1 that must not go below bf16 stays f32 and goes through the scalar fp32 shaders
+    const std::vector<vk_matmul_pipeline_pair>* mmp_map_wide = x_non_contig ? nullptr : ggml_vk_get_mul_mat_mat_pipeline_map_wide(ctx, src0, src1, dst, true);
+    const bool y_wide = mmp_map_wide != nullptr;
+
+    const bool y_non_contig = y_wide ? !ggml_vk_dim01_contiguous(src1) :
+                              y_decode_vector_staging ||
                               (ctx->device->coopmat2 && src1->type == GGML_TYPE_F32) ||
                               // Intel coopmat1: force f32->f16 conversion so the f16 B-type quant pipeline is used.
                               (ctx->device->coopmat_support && !ctx->device->coopmat2 &&
@@ -7414,13 +7500,15 @@ static void ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
                                ggml_is_quantized(src0->type) && src1->type == GGML_TYPE_F32) ||
                               (src0->type == GGML_TYPE_BF16 && src1->type != GGML_TYPE_BF16) ||
                               !ggml_vk_dim01_contiguous(src1);
+    // the type a non-contiguous src1 is copied to
+    const ggml_type y_copy_type = y_wide ? GGML_TYPE_F32 : f16_type;
 
-    const bool y_f32_kernel = src1->type == GGML_TYPE_F32 && !y_non_contig;
+    const bool y_f32_kernel = src1->type == GGML_TYPE_F32 && (y_wide || !y_non_contig);
 
-    bool quantize_y = ctx->device->integer_dot_product && src1->type == GGML_TYPE_F32 && ggml_is_contiguous(src1) && !y_non_contig && (ne11 * ne10) % 4 == 0;
+    bool quantize_y = !y_wide && ctx->device->integer_dot_product && src1->type == GGML_TYPE_F32 && ggml_is_contiguous(src1) && !y_non_contig && (ne11 * ne10) % 4 == 0;
 
     // Check for mmq first
-    const std::vector<vk_matmul_pipeline_pair>* mmp_map = quantize_y ? ggml_vk_get_mul_mat_mat_pipeline_map(ctx, src0->type, GGML_TYPE_Q8_1, (ggml_prec)dst->op_params[0], true) : nullptr;
+    const std::vector<vk_matmul_pipeline_pair>* mmp_map = quantize_y ? ggml_vk_get_mul_mat_mat_pipeline_map(ctx, src0->type, GGML_TYPE_Q8_1, (ggml_prec)dst->op_params[0], true) : mmp_map_wide;
 
     if (mmp_map == nullptr) {
         // Fall back to f16 dequant mul mat
@@ -7437,7 +7525,7 @@ static void ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
     }
 
     // Coopmat2 MUL_MAT_ID BK specialization constants in ggml_vk_load_shaders are at most 64.
-    const uint32_t y_staged_row_stride = ctx->device->coopmat2 && !quantize_y ? ggml_vk_align_size(ne10, 64) : ne10;
+    const uint32_t y_staged_row_stride = ctx->device->coopmat2 && !quantize_y && !y_wide ? ggml_vk_align_size(ne10, 64) : ne10;
     const bool y_needs_k_padding = ne10 != y_staged_row_stride;
     const bool y_needs_reformat = y_non_contig || y_needs_k_padding;
     qy_needs_dequant = qy_needs_dequant || y_needs_k_padding;
@@ -7473,8 +7561,8 @@ static void ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
 
     auto make_y_staged_dst = [&]() {
         ggml_tensor y_staged_dst = *src1;
-        y_staged_dst.type = f16_type;
-        y_staged_dst.nb[0] = ggml_type_size(f16_type);
+        y_staged_dst.type = y_copy_type;
+        y_staged_dst.nb[0] = ggml_type_size(y_copy_type);
         y_staged_dst.nb[1] = y_staged_dst.nb[0] * y_staged_row_stride;
         y_staged_dst.nb[2] = y_staged_dst.nb[1] * ne11;
         y_staged_dst.nb[3] = y_staged_dst.nb[2] * y_staged_dst.ne[2];
@@ -7494,7 +7582,7 @@ static void ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
             y_staged_dst_ptr = &y_staged_dst;
         }
 
-        to_fp16_vk_1 = ggml_vk_get_cpy_pipeline(ctx, src1, y_staged_dst_ptr, f16_type);
+        to_fp16_vk_1 = ggml_vk_get_cpy_pipeline(ctx, src1, y_staged_dst_ptr, y_copy_type);
     } else {
         to_fp16_vk_1 = ggml_vk_get_to_fp16(ctx, src1->type);
     }
@@ -7731,7 +7819,7 @@ static void ggml_vk_mul_mat_vec_id_q_f16(ggml_backend_vk_context * ctx, vk_conte
     const bool y_non_contig = !ggml_vk_dim01_contiguous(src1);
 
     const bool f16_f32_kernel = src1->type == GGML_TYPE_F32;
-    bool quantize_y = ctx->device->integer_dot_product && src1->type == GGML_TYPE_F32 && ggml_is_contiguous(src1) && !y_non_contig && (ne11 * ne10) % 4 == 0 && ggml_vk_should_use_mmvq(ctx->device, ne01, ne12, ne10, src0->type);
+    bool quantize_y = !ggml_vk_mul_mat_src1_wide(src0, src1, dst) && ctx->device->integer_dot_product && src1->type == GGML_TYPE_F32 && ggml_is_contiguous(src1) && !y_non_contig && (ne11 * ne10) % 4 == 0 && ggml_vk_should_use_mmvq(ctx->device, ne01, ne12, ne10, src0->type);
 
     vk_pipeline to_fp16_vk_0 = nullptr;
     vk_pipeline to_fp16_vk_1 = nullptr;

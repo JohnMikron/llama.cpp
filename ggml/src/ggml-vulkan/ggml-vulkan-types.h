@@ -805,6 +805,8 @@ struct vk_device_struct {
     vk::DescriptorSetLayout dsl;
 
     std::map<vk_matmul_pipeline_key, std::vector<vk_matmul_pipeline_pair>> pipeline_matmul;
+    // [TAG_GGML_PREC] scalar fp32 quant x f32 pipelines for a src1 that must not go below bf16 (only built with fp16)
+    std::map<vk_matmul_pipeline_key, std::vector<vk_matmul_pipeline_pair>> pipeline_matmul_fp32;
     matmul_tile_selector_t matmul_tile_selector;
     matmul_tile_selector_t matmul_id_tile_selector;
 
