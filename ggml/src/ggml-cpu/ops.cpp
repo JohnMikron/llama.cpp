@@ -9971,7 +9971,6 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk_blocked(
 // as the blocked kernel; needs a head-independent mask and no ALiBi.
 template <ggml_type type_KV, int G>
 static void ggml_compute_forward_flash_attn_ext_f16_decode_stream(
-        const ggml_compute_params * params,
         ggml_tensor * dst,
         int iq3,
         int64_t ic_start, int64_t ic_end,
@@ -10344,8 +10343,8 @@ static void ggml_compute_forward_flash_attn_ext_f16(
             if (use_stream) {
                 for (int64_t iq3 = 0; iq3 < neq3; ++iq3) {
 #define FA_STREAM(G) (k->type == GGML_TYPE_F16 \
-        ? ggml_compute_forward_flash_attn_ext_f16_decode_stream<GGML_TYPE_F16,  G>(params, dst, iq3, ic_start, ic_end, chunk_partials, partial_stride) \
-        : ggml_compute_forward_flash_attn_ext_f16_decode_stream<GGML_TYPE_Q8_0, G>(params, dst, iq3, ic_start, ic_end, chunk_partials, partial_stride))
+        ? ggml_compute_forward_flash_attn_ext_f16_decode_stream<GGML_TYPE_F16,  G>(dst, iq3, ic_start, ic_end, chunk_partials, partial_stride) \
+        : ggml_compute_forward_flash_attn_ext_f16_decode_stream<GGML_TYPE_Q8_0, G>(dst, iq3, ic_start, ic_end, chunk_partials, partial_stride))
                     switch (gqa) {
                         case 1:  FA_STREAM(1); break;
                         case 2:  FA_STREAM(2); break;
