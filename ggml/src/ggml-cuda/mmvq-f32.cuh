@@ -217,6 +217,15 @@ static inline bool ggml_cuda_supports_olala_moe(const ggml_tensor * dst) {
     if (down_shexp != nullptr && !ggml_cuda_supports_mmvq_f32_id_type(down_shexp->type)) {
         return false;
     }
+    // For n_tokens > 8, grouped MoE wins on Q4_K/Q5_K (+32% vs cuBLAS); BF16/Q8_0/Q6_K stay on mul_mat_q/cuBLAS
+    if (cur->ne[1] > 8) {
+        const bool exps_k4_k5 =
+            up_exps->type   == GGML_TYPE_Q4_K || up_exps->type   == GGML_TYPE_Q5_K ||
+            down_exps->type == GGML_TYPE_Q4_K || down_exps->type == GGML_TYPE_Q5_K;
+        if (!exps_k4_k5) {
+            return false;
+        }
+    }
     // Verify contiguous row strides and 16-byte row alignment for all non-null inputs
     for (int i = 0; i <= 8; ++i) {
         if (dst->src[i] != nullptr) {
